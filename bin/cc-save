@@ -1,0 +1,173 @@
+#!/bin/zsh
+# cc-save: remember every Claude Code session open in Ghostty, so cc-restore
+# can reopen them (same folder, same conversation) after a restart.
+# Part of ghostty-claude-restore (MIT License).
+#
+#   cc-save           save now and print what was saved
+#   cc-save --status  is autosave on, when was the last save, how many older saves
+#   cc-save --auto    quiet mode, used by the autosave timer (launchd)
+#
+# It reads Claude Code's live-session files (<claude dir>/sessions/<pid>.json,
+# with pid, sessionId and cwd). Those files are internal to Claude Code, so a
+# future Claude Code release could change them.
+#
+# Safety rules, so autosave can never lose a good save:
+#   - 0 sessions found    -> the existing save is left untouched
+#   - Ghostty not running -> exit before any AppleScript (it would relaunch Ghostty)
+#   - the set of sessions changed -> the previous save is copied to
+#     <claude dir>/cc-snapshots/<date-time>.tsv first; see `cc-restore --list`
+#   - snapshots are kept for keep_days; the newest keep_min are always kept
+
+# ---- Settings you can change ----
+keep_days=14   # delete a snapshot only once it is older than this many days...
+keep_min=30    # ...and never when it is among the newest this many
+# ---------------------------------
+
+label=local.ghostty-claude-restore.autosave
+claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+out=$claude_dir/ghostty-restore.tsv
+snapdir=$claude_dir/cc-snapshots
+log=$HOME/Library/Logs/ghostty-claude-restore.log
+
+mode=save
+case $1 in
+  "")        ;;
+  --auto)    mode=auto ;;
+  --status)  mode=status ;;
+  -h|--help) print "Usage: cc-save [--status]"; exit 0 ;;
+  *)         print "Usage: cc-save [--status]"; exit 1 ;;
+esac
+auto=0; [[ $mode == auto ]] && auto=1
+say() { (( auto )) || print -r -- "$@" }
+
+ghostty_running() { ps -axo comm= | grep -q '/ghostty$' }
+
+# Print the session file of every live Claude Code process running inside Ghostty.
+live_sessions() {
+  local f pid p i
+  for f in $claude_dir/sessions/*.json(N); do
+    # A session that is closing can lose its file mid-read: skip it quietly.
+    pid=$(jq -r '.pid // empty' $f 2>/dev/null)
+    [[ -n $pid ]] || continue
+    [[ $(ps -o comm= -p $pid 2>/dev/null) == *claude* ]] || continue
+    p=$pid
+    for i in {1..6}; do
+      p=$(ps -o ppid= -p $p 2>/dev/null | tr -d ' ')
+      [[ -z $p || $p == 1 ]] && break
+      if [[ $(ps -o comm= -p $p 2>/dev/null) == *ghostty* ]]; then
+        print -r -- $f; break
+      fi
+    done
+  done
+}
+
+# "N min ago" / "N hr ago" / "N days ago" for a file's last-modified time.
+ago() {
+  local s=$(( $(date +%s) - $(stat -f %m $1) ))
+  if   (( s < 3600 ));  then print "$(( s / 60 )) min ago"
+  elif (( s < 86400 )); then print "$(( s / 3600 )) hr ago"
+  else                       print "$(( s / 86400 )) days ago"; fi
+}
+
+if [[ $mode == status ]]; then
+  autosave=0
+  if info=$(launchctl print gui/$UID/$label 2>/dev/null); then
+    autosave=1
+    every=$(awk '/run interval/ {print $4; exit}' <<< $info)
+    code=$(awk -F'= ' '/last exit code/ {print $2; exit}' <<< $info)
+    if   [[ $code == 0 ]];       then last="last run OK"
+    elif [[ $code == *never* ]]; then last="first run still going"
+    else                              last="last run ended with error $code"; fi
+    print "Autosave:    ON, every $(( every / 60 )) min ($last)"
+  else
+    print "Autosave:    OFF. Turn it on by running ./install.sh in the ghostty-claude-restore folder."
+  fi
+  if [[ -s $out ]]; then
+    print "Last save:   $(date -r $out '+%a %b %e %l:%M %p') ($(ago $out)), $(wc -l < $out | tr -d ' ') session(s)"
+    if ! ghostty_running; then
+      print "             Ghostty is closed, so nothing new gets saved until it is open again."
+    else
+      found=(${(f)"$(live_sessions)"})
+      if (( ${#found} == 0 )); then
+        print "             No Claude Code sessions are open in Ghostty, so this save is kept as is."
+      elif (( autosave && $(date +%s) - $(stat -f %m $out) > 900 )); then
+        print "             Older than 15 min while Claude Code is open: check $log"
+      fi
+    fi
+  else
+    print "Last save:   none yet"
+  fi
+  snaps=($snapdir/*.tsv(N.On))
+  (( ${#snaps} )) && print "Older saves: ${#snaps}, back to $(date -r $snaps[-1] '+%a %b %e'). See them: cc-restore --list"
+  exit 0
+fi
+
+if ! ghostty_running; then
+  say "Ghostty is not running, nothing to save."
+  (( auto )) && exit 0 || exit 1
+fi
+
+found=(${(f)"$(live_sessions)"})
+if (( ${#found} == 0 )); then
+  say "No Claude Code sessions found in Ghostty. Previous save left as is."
+  (( auto )) && exit 0 || exit 1
+fi
+
+mkdir -p $claude_dir
+tmp=$(mktemp -t cc-save) || exit 1
+trap 'rm -f $tmp $tmp.sorted' EXIT
+
+# Tab order. A manual run asks Ghostty for its tab titles. Autosave skips that:
+# under launchd, macOS holds the request behind a permission popup (2-minute
+# timeout). Instead it keeps the order of the last save, and new sessions go
+# at the end in the order they were started.
+titles=()
+(( auto )) || titles=("${(@f)$(osascript -e 'tell application "Ghostty" to get name of every terminal' 2>/dev/null | sed 's/, /\n/g')}")
+prev=(); [[ -s $out ]] && prev=("${(@f)$(cut -f1 $out)}")
+
+for f in $found; do
+  # A session that is closing can lose its file mid-read: skip it, never write a blank row.
+  id=$(jq -r '.sessionId // empty' $f 2>/dev/null)
+  cwd=$(jq -r '.cwd // empty' $f 2>/dev/null)
+  [[ -n $id && -n $cwd ]] || continue
+  started=$(jq -r '.startedAt // 0' $f 2>/dev/null)
+  [[ $started == <-> ]] || started=0
+  transcript=($claude_dir/projects/*/$id.jsonl(N))
+  title=""
+  [[ -n $transcript ]] && title=$(grep -E '"type":"(custom-title|ai-title)"' $transcript[1] | tail -1 | jq -r '.customTitle // .aiTitle // .title // empty' 2>/dev/null)
+
+  # Position = index of the Ghostty tab whose title ends with this session's title.
+  # Otherwise keep its place from the last save; otherwise it goes last.
+  pos=999
+  for i in {1..$#titles}; do
+    [[ -n $title && $titles[$i] == *"$title" ]] && { pos=$i; break }
+  done
+  if (( pos == 999 && ${prev[(Ie)$id]} )); then pos=$(( 500 + ${prev[(Ie)$id]} )); fi
+  printf '%03d\t%015d\t%s\t%s\t%s\n' $pos $started $id $cwd "${title:-untitled}" >> $tmp
+done
+
+if [[ ! -s $tmp ]]; then
+  say "No readable Claude Code sessions found. Previous save left as is."
+  (( auto )) && exit 0 || exit 1
+fi
+
+sort $tmp | cut -f3- > $tmp.sorted
+
+# Before replacing a save whose set of sessions differs, keep a dated copy of it,
+# then drop copies older than keep_days (the newest keep_min always stay).
+if [[ -s $out ]] && [[ "$(cut -f1 $out | sort)" != "$(cut -f1 $tmp.sorted | sort)" ]]; then
+  mkdir -p $snapdir
+  cp -p $out $snapdir/$(date -r $out +%Y%m%d-%H%M%S).tsv
+  snaps=($snapdir/*.tsv(N.On))   # names are timestamps, so newest first
+  cutoff=$(( $(date +%s) - keep_days * 86400 ))
+  for f in ${snaps[$(( keep_min + 1 )),-1]}; do
+    (( $(stat -f %m $f) < cutoff )) && rm -f $f
+  done
+fi
+
+mv $tmp.sorted $out
+
+n=$(wc -l < $out | tr -d ' ')
+say "Saved $n session(s). After restarting, open Ghostty and run: cc-restore"
+(( auto )) || cut -f2,3 $out | sed "s|$HOME|~|" | awk -F'\t' '{printf "  %-28s %s\n", $1, $2}'
+exit 0

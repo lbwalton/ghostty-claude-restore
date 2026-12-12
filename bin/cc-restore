@@ -1,0 +1,130 @@
+#!/bin/zsh
+# cc-restore: reopen the Claude Code sessions saved by cc-save, one Ghostty tab
+# each, in a new window, running `claude --resume <id>` in the right folder.
+# Part of ghostty-claude-restore (MIT License).
+#
+#   cc-restore             reopen the latest save
+#   cc-restore --list      show the latest save (0) and older saves (1, 2, ...)
+#   cc-restore <n>         reopen save n from --list
+#   cc-restore 3 5 11      reopen several saves at once, in 1 window
+#   --dry-run              print what it would open without opening anything
+#
+# Sessions that are already open somewhere are skipped, and a session found in
+# more than 1 of the picked saves opens once, so nothing doubles up.
+#
+# Set CC_RESUME_CMD to type something other than `claude --resume` before each
+# session ID, for example CC_RESUME_CMD="claude --model opus --resume".
+
+claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+resume_cmd=${CC_RESUME_CMD:-claude --resume}
+latest=$claude_dir/ghostty-restore.tsv
+snaps=($claude_dir/cc-snapshots/*.tsv(NOn))   # newest first
+all=($latest $snaps)
+usage="Usage: cc-restore [--list] [<n> ...] [--dry-run]"
+
+dry=0; list=0; picks=()
+for a in "$@"; do
+  case $a in
+    --dry-run) dry=1 ;;
+    --list|-l) list=1 ;;
+    <->)       picks+=($a) ;;
+    -h|--help) echo $usage; exit 0 ;;
+    *)         echo $usage; exit 1 ;;
+  esac
+done
+(( ${#picks} )) || picks=(0)
+oldest=${${(nO)picks}[1]}   # highest number picked = oldest save
+
+if (( list )); then
+  [[ -s $latest ]] || { echo "Nothing saved yet. Run cc-save (or wait for autosave)."; exit 0 }
+  for i in {1..${#all}}; do
+    f=$all[$i]; [[ -s $f ]] || continue
+    printf '%2d  %s  %d session(s)\n' $(( i - 1 )) "$(date -r $f '+%a %b %e %l:%M %p')" $(wc -l < $f)
+    cut -f3 $f | sed 's/^/      /'
+  done
+  echo "Reopen one with: cc-restore <n>   (several at once: cc-restore <n> <n> ...)"
+  exit 0
+fi
+
+[[ -s $latest ]] || { echo "Nothing saved yet. Run cc-save (or wait for autosave)."; exit 1 }
+files=()
+for p in $picks; do
+  f=$all[$(( p + 1 ))]
+  [[ -n $f && -s $f ]] || { echo "Nothing saved at $p. Run cc-restore --list to see what is saved."; exit 1 }
+  files+=($f)
+done
+
+# Session IDs already running, so they are not opened a second time
+# (2 Claude Code processes on 1 conversation would both write to it).
+live=()
+for f in $claude_dir/sessions/*.json(N); do
+  pid=$(jq -r '.pid // empty' $f 2>/dev/null)
+  [[ -n $pid ]] || continue
+  [[ $(ps -o comm= -p $pid 2>/dev/null) == *claude* ]] && live+=($(jq -r '.sessionId // empty' $f 2>/dev/null))
+done
+
+args=(); seen=(); skipped=0
+for file in $files; do
+  while IFS=$'\t' read -r id cwd title; do
+    (( ${seen[(Ie)$id]} )) && continue   # already counted from another picked save
+    seen+=($id)
+    if (( ${live[(Ie)$id]} )); then (( skipped++ )); continue; fi
+    if (( dry )); then
+      echo "cd $cwd && $resume_cmd $id    # $title"
+    else
+      args+=("$id" "$cwd")
+    fi
+  done < $file
+done
+
+(( skipped )) && echo "Skipped $skipped session(s) that are already open."
+(( dry )) && exit 0
+if (( ! ${#args} )); then
+  echo "Nothing to reopen: everything in that save is already open."
+  # Likely a new session got saved over the old set. Point at the newest
+  # older save that still has sessions which are not open (never auto-open it).
+  for i in {$(( oldest + 2 ))..${#all}}; do
+    f=$all[$i]; [[ -s $f ]] || continue
+    more=0
+    while IFS=$'\t' read -r id _; do (( ${live[(Ie)$id]} )) || (( more++ )); done < $f
+    if (( more )); then
+      echo "The save from $(date -r $f '+%a %b %e %l:%M %p') has $more more. To reopen them: cc-restore $(( i - 1 ))"
+      break
+    fi
+  done
+  exit 0
+fi
+
+osascript - "$resume_cmd" "${args[@]}" <<'EOF' >/dev/null || {
+on run argv
+  set resumeCmd to item 1 of argv
+  tell application "Ghostty"
+    set w to missing value
+    repeat with i from 2 to (count of argv) by 2
+      set cfg to new surface configuration
+      set initial working directory of cfg to (item (i + 1) of argv)
+      set initial input of cfg to resumeCmd & " " & (item i of argv) & linefeed
+      if w is missing value then
+        set w to new window with configuration cfg
+      else
+        new tab in w with configuration cfg
+      end if
+    end repeat
+    activate
+  end tell
+end run
+EOF
+  echo "Ghostty did not accept the request. Check that:"
+  echo "  1. Ghostty is 1.3 or newer (AppleScript arrived in 1.3)"
+  echo "  2. your Ghostty config does not set macos-applescript = false"
+  echo "  3. System Settings > Privacy & Security > Automation allows your terminal to control Ghostty"
+  exit 1
+}
+
+if (( ${#files} == 1 )); then
+  echo "Reopened $(( ${#args} / 2 )) session(s) from $(date -r $files[1] '+%a %b %e %l:%M %p')."
+else
+  echo "Reopened $(( ${#args} / 2 )) session(s) from saves ${(j:, :)picks}."
+fi
+(( ${#snaps} )) && echo "Wrong set? See older saves with: cc-restore --list"
+exit 0

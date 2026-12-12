@@ -1,0 +1,6 @@
+# Saves and logs belong on your Mac, never in the repo
+# (they hold your session titles and folder paths).
+*.tsv
+*.log
+cc-snapshots/
+.DS_Store
